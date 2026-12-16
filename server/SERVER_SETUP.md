@@ -383,7 +383,10 @@ Tell each friend on first join: type `/register <pw> <pw>`. Until they register 
 
 ## 14. Schedule daily backups and reboot on crash
 
+Run a backup first. Check that it writes a snapshot under `~/my_server/backups/`. Cron needs that directory to open the log file.
+
 ```bash
+mc-backup
 crontab -e
 ```
 
@@ -394,9 +397,13 @@ crontab -e
 @reboot /home/ubuntu/my_server/scripts/start.sh
 ```
 
-This runs `backup.sh` at 06:00 UTC every day and reboots the server if the tmux/VM crashes. Adjust the `0 6 * * *` prefix for a different time (`minute hour day-of-month month day-of-week`). Pick an off-peak hour for your group - `save-all flush` stalls the tick loop briefly while writing chunks.
+Cron runs the backup daily at 06:00 in the VM's time zone. Pick an off-peak hour because `save-all flush` briefly stalls the server. The `@reboot` entry starts Minecraft when the VM boots.
 
-`backup.sh` keeps the newest `KEEP=2` snapshots by default and overwrites older ones. Override with `KEEP=N` env var in the cron line if you want more.
+The script keeps two snapshots by default. To keep seven, put `KEEP=7` before the script path in the cron entry. Use a positive integer of up to nine digits.
+
+The script uses `flock` on the server and creates a hard link in the backup directory. If you use a mounted drive for `BACKUP_DIR`, check that it supports hard links.
+
+The script checks that it can read the archive before it publishes the snapshot and prunes older backups. If a backup is already running for this server, the second job exits with an error. Check `~/my_server/backups/backup.log` if a snapshot is missing.
 
 ---
 

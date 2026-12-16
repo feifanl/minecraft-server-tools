@@ -1,87 +1,95 @@
 #!/usr/bin/env bash
-#
-# backup.sh - safe, regular backup of Minecraft world data
-
-# Creates a tar.gz snapshot of every world directory and overwrites old ones,
-# keeping only the N newest. If the server is running, it pauses autosave,
-# forces a flush to disk, snapshots, then re-enables autosave (so you don't 
-# tar a half-written chunk).
-
 set -euo pipefail
+export LC_ALL=C
 
-# Override via env vars when calling.
-
-# Server directory.
 SERVER_DIR="${SERVER_DIR:-$HOME/my_server}"
-
-# Where backups are saved to, keep default.
 BACKUP_DIR="${BACKUP_DIR:-$SERVER_DIR/backups}"
-
-# The tmux session name, must match name in start.sh if you change from default.
 TMUX_SESSION="${TMUX_SESSION:-mc}"
+KEEP="${KEEP-2}"
 
-# How many world backups to retain at any given moment. 2 is enough for daily backups 
-# for playing on a server with friends. Old backups will be overwritten every time
-# a new backup is generated.
-KEEP="${KEEP:-2}"
-
-# World directory names, Fabric uses these three.
-WORLDS=("world" "world_nether" "world_the_end")
-
-mkdir -p "$BACKUP_DIR"
-cd "$SERVER_DIR"
-
-# Timestamped name for backup, auto-sorts by date
-TS="$(date +%Y%m%d-%H%M%S)"
-ARCHIVE="$BACKUP_DIR/world-$TS.tar.gz"
-
-# Check if server is live, if not can just backup immediately
-server_running=0
-if tmux has-session -t "$TMUX_SESSION" 2>/dev/null; then
-    server_running=1
+if [[ ! $KEEP =~ ^[0-9]{1,9}$ ]] || (( 10#$KEEP == 0 )); then
+    echo "KEEP must be a positive decimal integer of at most nine digits." >&2
+    exit 1
 fi
+KEEP=$((10#$KEEP))
+
+exec 9>>"$SERVER_DIR/.backup.lock"
+if ! flock -n 9; then
+    echo "Cannot acquire backup lock in $SERVER_DIR." >&2
+    exit 1
+fi
+
+worlds=()
+for world in world world_nether world_the_end; do
+    [[ -d "$SERVER_DIR/$world" ]] && worlds+=("$world")
+done
+if (( ! ${#worlds[@]} )); then
+    echo "No world directories found in $SERVER_DIR." >&2
+    exit 1
+fi
+
+mkdir -p -- "$BACKUP_DIR"
+archive="$BACKUP_DIR/world-$(date +%Y%m%d-%H%M%S).tar.gz"
+staging=
+save_state=cold
 
 mc_cmd() {
     tmux send-keys -t "$TMUX_SESSION" "$1" Enter
 }
 
 cleanup() {
-    if [[ $server_running -eq 1 ]]; then
-        mc_cmd "save-on" || true
-        mc_cmd "say Backup complete." || true
+    local status=$?
+    trap '' HUP INT QUIT TERM PIPE
+    if [[ $save_state == pausing_or_paused ]] && ! mc_cmd "save-on"; then
+        echo "Failed to re-enable autosave. Run save-on in the server console." >&2
+        status=1
     fi
+    if [[ -n $staging ]]; then
+        rm -f -- "$staging" || status=1
+    fi
+    if [[ $save_state != cold ]]; then
+        if (( status == 0 )); then
+            mc_cmd "say Backup complete." || true
+        else
+            mc_cmd "say Backup failed." || true
+        fi
+    fi
+    exit "$status"
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 131' QUIT
+trap 'exit 141' PIPE
+trap 'exit 143' TERM
 
-if [[ $server_running -eq 1 ]]; then
-    mc_cmd "say Backup starting — autosave paused."
+staging=$(mktemp -- "$BACKUP_DIR/.world-XXXXXXXX")
+if tmux has-session -t "$TMUX_SESSION" 2>/dev/null; then
+    mc_cmd "say Backup starting."
+    save_state=pausing_or_paused
     mc_cmd "save-off"
     mc_cmd "save-all flush"
-    
     sleep 10
 else
-    echo "tmux session '$TMUX_SESSION' not running — taking cold backup."
+    echo "tmux session '$TMUX_SESSION' not running. Taking cold backup."
 fi
 
-# Only tar world dirs that actually exist (the Nether and End may not have been
-# explored yet).
-EXISTING_WORLDS=()
-for w in "${WORLDS[@]}"; do
-    [[ -d "$SERVER_DIR/$w" ]] && EXISTING_WORLDS+=("$w")
+tar -czf "$staging" -C "$SERVER_DIR" "${worlds[@]}"
+if [[ $save_state == pausing_or_paused ]]; then
+    mc_cmd "save-on"
+    save_state=resumed
+fi
+tar -tzf "$staging" >/dev/null
+ln -T -- "$staging" "$archive"
+echo "Backup written: $archive"
+
+oldest_first=()
+for file in "$BACKUP_DIR"/world-*.tar.gz; do
+    [[ $file != "$archive" && -f $file && ! -L $file ]] || continue
+    [[ ${file##*/} =~ ^world-[0-9]{8}-[0-9]{6}\.tar\.gz$ ]] || continue
+    oldest_first+=("$file")
 done
-
-if [[ ${#EXISTING_WORLDS[@]} -eq 0 ]]; then
-    echo "No world directories found in $SERVER_DIR — nothing to back up." >&2
-    exit 1
-fi
-
-tar -czf "$ARCHIVE" -C "$SERVER_DIR" "${EXISTING_WORLDS[@]}"
-
-echo "Backup written: $ARCHIVE ($(du -h "$ARCHIVE" | cut -f1))"
-
-# Delete old snapshots
-mapfile -t old < <(ls -1t "$BACKUP_DIR"/world-*.tar.gz 2>/dev/null | tail -n +$((KEEP + 1)))
-for f in "${old[@]}"; do
-    rm -f -- "$f"
-    echo "Pruned: $f"
+for ((i=0; i <= ${#oldest_first[@]} - KEEP; i++)); do
+    rm -- "${oldest_first[i]}"
+    echo "Pruned: ${oldest_first[i]}"
 done

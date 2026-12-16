@@ -156,13 +156,10 @@ Add to crontab (`crontab -e`):
 
 ```cron
 @reboot tmux new -d -s sunlit "cd /home/ubuntu/sunlit_server && ./startserver.sh"
-0 6 * * * /home/ubuntu/minecraft-server/server/scripts/backup.sh
+0 6 * * * SERVER_DIR=/home/ubuntu/sunlit_server TMUX_SESSION=sunlit bash /home/ubuntu/minecraft-server/server/scripts/backup.sh
 ```
 
-`backup.sh` from this repo works as-is — it tar.gz's `world/`. Set `SERVER_DIR=$HOME/sunlit_server` env var when invoking if needed:
-```cron
-0 6 * * * SERVER_DIR=/home/ubuntu/sunlit_server /home/ubuntu/minecraft-server/server/scripts/backup.sh
-```
+Keep `TMUX_SESSION` in sync with the session name in the reboot command. The script sends save commands to that session and writes snapshots to `~/sunlit_server/backups/`.
 
 ---
 
